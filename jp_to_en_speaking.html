@@ -102,8 +102,9 @@
   <div id="practiceArea" style="display:none;">
     <div class="statbar">
       <div>全 <b id="statTotal">0</b> 問</div>
-      <div>要復習(Lv0) <b id="statLow">0</b></div>
-      <div>習得(Lv4) <b id="statHigh">0</b></div>
+      <div>未判定 <b id="statUnjudged">0</b></div>
+      <div>要復習(〜59%) <b id="statLow">0</b></div>
+      <div>習得(80%〜) <b id="statHigh">0</b></div>
     </div>
 
     <div class="card">
@@ -174,6 +175,14 @@
                     border-radius:4px;font-family:var(--mono);font-size:13px;background:#fdfcfa;">
       <button class="ghost" id="applyLessonBtn" style="font-size:12px;padding:9px 14px;min-height:auto;">適用</button>
     </div>
+    <div class="row" style="margin-bottom:10px;">
+      <label style="font-size:12px;color:var(--muted);font-family:var(--mono);">出題順</label>
+      <select id="orderMode" style="flex:1;min-width:140px;padding:9px;border:1px solid var(--paper-line);
+              border-radius:4px;font-family:var(--mono);font-size:12px;background:#fdfcfa;">
+        <option value="weighted">苦手優先(ランダム)</option>
+        <option value="sequential">番号順(id順)</option>
+      </select>
+    </div>
     <div id="lessonStatus" style="font-size:11px;color:var(--muted);font-family:var(--mono);margin-bottom:12px;"></div>
 
     <div class="row" style="margin-bottom:12px;">
@@ -191,7 +200,7 @@
     </div>
 
     <div class="hint">
-      苦手な問題ほど出題されやすくなります。同じidの問題は答えの数だけ連続で出題され、まだ言っていない答えを言えたら正解です。
+      正答率の低い問題ほど出題されやすくなります(5回出題してから判定。それまでは最優先)。同じidの問題は答えの数だけ連続で出題され、まだ言っていない答えを言えたら正解です。
     </div>
   </div>
 
@@ -254,8 +263,8 @@
 <script src="english_data.js" onerror="console.log('english_data.js not found')"></script>
 <script>
 // ===== Version =====
-const APP_VERSION = 'v3.5';
-const APP_UPDATED = '2026-11-19';
+const APP_VERSION = 'v3.6';
+const APP_UPDATED = '2026-12-01';
 document.getElementById('versionLabel').textContent = APP_VERSION + ' (' + APP_UPDATED + ')';
 
 // ===== Sound effects =====
@@ -300,7 +309,7 @@ const els = {};
 ['fileInput','pasteArea','loadPasteBtn','loadStatus','practiceArea','emptyState',
  'jaPrompt','lvlChip','lessonChip','groupChip','variantCounter','statusLine','micBtn',
  'waveform','resultBox','badge','heardText','feedbackText','answerList','nextRow','nextBtn','giveUpBtn',
- 'exportBtn','statTotal','statLow','statHigh','apiKeyInput','saveKeyBtn','keyStatus','handsFreeBtn','hfStatus','lessonFilter','applyLessonBtn','lessonStatus','lastHeard',
+ 'exportBtn','statTotal','statLow','statHigh','statUnjudged','orderMode','apiKeyInput','saveKeyBtn','keyStatus','handsFreeBtn','hfStatus','lessonFilter','applyLessonBtn','lessonStatus','lastHeard',
  'modelSelect','listModelsBtn','autoSpeak','rateSelect'].forEach(id => els[id] = document.getElementById(id));
 
 // ===== Storage shim (window.storage in artifacts, localStorage elsewhere) =====
@@ -679,6 +688,14 @@ async function applyLessonFilter(persist){
   if(questions.length) nextQuestion();
 }
 
+els.orderMode.addEventListener('change', async () => {
+  orderMode = els.orderMode.value;
+  await store.set(ORDER_STORE, orderMode);
+  queue = [];
+  lastQKey = null;          // sequential restarts from the first id
+  if(questions.length) nextQuestion();
+});
+
 els.applyLessonBtn.addEventListener('click', () => applyLessonFilter(true));
 els.lessonFilter.addEventListener('keydown', e => {
   if(e.key === 'Enter') applyLessonFilter(true);
@@ -695,8 +712,28 @@ function shuffle(a){
 }
 
 // Weighted pick: lower mastery level -> more likely
+// An item's accuracy is only trusted once it has been asked this many times.
+// Until then it is given top priority, so a lucky first run cannot bury it.
+const MIN_SEEN_FOR_RATE = 5;
+
+function accuracyOf(key){
+  const st = getStats(key);
+  const seen = st.seen || 0;
+  const judged = seen >= MIN_SEEN_FOR_RATE;
+  const rate = seen ? (st.correct || 0) / seen : 0;
+  return { seen, correct: st.correct || 0, rate, judged };
+}
+
+// 5 = asked most often, 1 = asked least. 100% -> 1, 50% -> 3, 0% -> 5.
+function priorityWeight(key){
+  const a = accuracyOf(key);
+  if(!a.judged) return 5;
+  const w = Math.round(1 + 4 * (1 - a.rate));
+  return Math.max(1, Math.min(5, w));
+}
+
 function pickWeighted(pool){
-  const weights = pool.map(q => Math.max(1, 5 - getStats(q.key).level));
+  const weights = pool.map(q => priorityWeight(q.key));
   const total = weights.reduce((a,b) => a + b, 0);
   let r = Math.random() * total;
   for(let i = 0; i < pool.length; i++){
@@ -708,8 +745,35 @@ function pickWeighted(pool){
 
 // Build the next run of questions. If the picked question belongs to a group,
 // queue up every question in that group (random order) before moving on.
+const ORDER_STORE = 'order_mode_v1';
+let orderMode = 'weighted';   // 'weighted' | 'sequential'
+
+// id order: numeric where the ids are numbers, text otherwise
+function byId(a, b){
+  const na = parseFloat(a.rawId), nb = parseFloat(b.rawId);
+  const aNum = !isNaN(na), bNum = !isNaN(nb);
+  if(aNum && bNum && na !== nb) return na - nb;
+  if(aNum !== bNum) return aNum ? -1 : 1;
+  return String(a.rawId).localeCompare(String(b.rawId));
+}
+
 function refillQueue(){
   const active = activeQuestions();
+  if(!active.length){ queue = []; return; }
+
+  // Straight id order, wrapping around at the end. Grouping is not applied
+  // here: the order is the one in the sheet, with nothing reshuffled.
+  if(orderMode === 'sequential'){
+    const ordered = active.slice().sort(byId);
+    let idx = 0;
+    if(lastQKey){
+      const at = ordered.findIndex(q => q.key === lastQKey);
+      if(at >= 0) idx = (at + 1) % ordered.length;
+    }
+    queue = [ordered[idx].key];
+    return;
+  }
+
   let pool = active;
   if(active.length > 1 && lastQKey){
     const without = active.filter(q => q.key !== lastQKey);
@@ -742,7 +806,10 @@ function renderQuestion(){
   setRich(els.jaPrompt, currentQ.jaRuns || currentQ.ja);
 
   const lv = getStats(currentQ.key).level;
-  els.lvlChip.textContent = 'Lv.' + lv;
+  const acc = accuracyOf(currentQ.key);
+  els.lvlChip.textContent = acc.judged
+    ? Math.round(acc.rate * 100) + '% (' + acc.correct + '/' + acc.seen + ')'
+    : '未判定 (' + acc.seen + '/' + MIN_SEEN_FOR_RATE + ')';
 
   if(currentQ.lesson){
     els.lessonChip.textContent = 'Lesson ' + currentQ.lesson;
@@ -795,14 +862,16 @@ els.nextBtn.addEventListener('click', () => {
 function updateStatBar(){
   const active = activeQuestions();
   els.statTotal.textContent = active.length;
-  let low = 0, high = 0;
+  let unjudged = 0, weak = 0, strong = 0;
   active.forEach(q => {
-    const lv = getStats(q.key).level;
-    if(lv === 0) low++;
-    if(lv >= 4) high++;
+    const a = accuracyOf(q.key);
+    if(!a.judged){ unjudged++; return; }
+    if(a.rate < 0.6) weak++;
+    else if(a.rate >= 0.8) strong++;
   });
-  els.statLow.textContent = low;
-  els.statHigh.textContent = high;
+  els.statLow.textContent = weak;
+  els.statHigh.textContent = strong;
+  if(els.statUnjudged) els.statUnjudged.textContent = unjudged;
 }
 
 // ===== Text to speech =====
@@ -1808,11 +1877,15 @@ function updateProgress(key, correct){
 
 // ===== Export =====
 els.exportBtn.addEventListener('click', () => {
-  const rows = [['id','group','lesson','english','japanese','note','level','correct','wrong','seen']];
+  const rows = [['id','group','lesson','english','japanese','note','seen','correct','wrong','正答率','出題重み','level']];
   questions.forEach(q => {
     const st = getStats(q.key);
     q.variants.forEach(v => {
-      rows.push([q.rawId, q.group, q.lesson, v.en, q.ja, v.note, st.level, st.correct, st.wrong, st.seen]);
+      const a = accuracyOf(q.key);
+      rows.push([q.rawId, q.group, q.lesson, v.en, q.ja, v.note,
+                 a.seen, a.correct, st.wrong,
+                 a.judged ? Math.round(a.rate * 100) + '%' : '未判定',
+                 priorityWeight(q.key), st.level]);
     });
   });
   const csv = rows.map(r => r.map(x => `"${String(x).replace(/"/g,'""')}"`).join(',')).join('\n');
@@ -1833,6 +1906,9 @@ els.exportBtn.addEventListener('click', () => {
 
   const lf = await store.get(LESSON_FILTER_STORE);
   if(lf){ els.lessonFilter.value = lf; lessonFilter = parseLessonFilter(lf); }
+
+  const om = await store.get(ORDER_STORE);
+  if(om === 'sequential' || om === 'weighted'){ orderMode = om; els.orderMode.value = om; }
 
   if(typeof window.EMBEDDED_CSV === 'string' && window.EMBEDDED_CSV.trim()){
     loadQuestions(Papa.parse(window.EMBEDDED_CSV.trim()).data);
