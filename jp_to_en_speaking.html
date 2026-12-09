@@ -70,6 +70,13 @@
   .block{margin-bottom:12px;}
   .block .label{font-family:var(--mono);font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:5px;}
   .block .body{font-size:14px;line-height:1.6;}
+  .cand{font-family:var(--mono);font-size:13px;line-height:1.5;padding:3px 0;
+        display:flex;align-items:baseline;gap:6px;flex-wrap:wrap;}
+  .cand-no{color:var(--muted);flex-shrink:0;}
+  .cand-used{background:var(--accent-dim);border-radius:4px;padding:3px 6px;}
+  .cand-tag{font-size:10px;color:var(--accent);border:1px solid var(--accent);
+            border-radius:10px;padding:0 6px;flex-shrink:0;}
+  .cand-note{font-size:10px;color:var(--muted);font-family:var(--mono);margin-top:5px;}
 
   .ans-item{display:flex;align-items:flex-start;gap:8px;padding:8px 0;border-bottom:1px dotted var(--paper-line);}
   .ans-item:last-child{border-bottom:none;}
@@ -263,8 +270,8 @@
 <script src="english_data.js" onerror="console.log('english_data.js not found')"></script>
 <script>
 // ===== Version =====
-const APP_VERSION = 'v3.6';
-const APP_UPDATED = '2026-12-01';
+const APP_VERSION = 'v3.7';
+const APP_UPDATED = '2026-12-09';
 document.getElementById('versionLabel').textContent = APP_VERSION + ' (' + APP_UPDATED + ')';
 
 // ===== Sound effects =====
@@ -833,6 +840,7 @@ function renderQuestion(){
     els.variantCounter.textContent = '';
   }
 
+  lastCandidates = [];
   els.resultBox.style.display = 'none';
   els.nextRow.style.display = 'none';
   // In hands-free the mic opens by itself; the button stays only as a fallback.
@@ -1137,6 +1145,7 @@ let countdownTimer = null;
 // Timing instrumentation, shown in the diagnostic line
 let micOpenedAt = 0;
 let lastTiming = '';
+let lastCandidates = [];     // the recognition candidates of the current attempt
 let gradeTicker = null;
 
 function cancelAutoNext(silent){
@@ -1506,6 +1515,7 @@ function animateWaveform(){
 
 // ===== Grading =====
 async function handleTranscript(transcript, candidates){
+  lastCandidates = (candidates && candidates.length) ? candidates.slice() : [transcript];
   stopListening();
   els.micBtn.style.display = 'none';
   if(!currentQ) return;
@@ -1582,7 +1592,7 @@ async function gradeAnswer(q, transcript, remaining, said, candidates){
 
 【出力形式】
 必ず次のJSON形式のみで出力してください。他の文章は一切含めないでください。
-{"correct": true または false, "matchedIndex": 一致した候補の番号(整数。一致しなければ -1), "feedback": "日本語で1〜2文の短いコメント。模範解答と表現が違う場合はその違いを簡潔に指摘する。言い直しやつなぎ語には絶対に言及しない。"}`;
+{"correct": true または false, "matchedIndex": 一致した模範解答の番号(整数。一致しなければ -1), "usedCandidate": 判定に使った認識候補の番号(1始まりの整数。どれも使えなかった場合は 0), "feedback": "日本語で1〜2文の短いコメント。模範解答と表現が違う場合はその違いを簡潔に指摘する。言い直しやつなぎ語には絶対に言及しない。"}`;
 
   const remainList = remaining.map((v, i) => `${i}: ${v.en}`).join('\n');
   const saidList = said.length ? said.map(v => `- ${v.en}`).join('\n') : '(なし)';
@@ -1730,6 +1740,29 @@ async function callModelOnce(model, systemPrompt, userPrompt, useThinkingConfig)
 }
 
 // ===== Result display =====
+// Show every recognition candidate, not just the top guess: the grader sees all
+// of them, so the top one being wrong does not mean the answer was misheard.
+function renderHeard(transcript, result){
+  const cands = lastCandidates.length ? lastCandidates : [transcript];
+  const used = Number.isInteger(result && result.usedCandidate) ? result.usedCandidate : 0;
+
+  if(cands.length === 1){
+    els.heardText.innerHTML = '<div class="cand">' + escapeHtml(cands[0]) + '</div>';
+    return;
+  }
+
+  const marks = ['①','②','③','④','⑤','⑥','⑦','⑧'];
+  els.heardText.innerHTML = cands.map((c, i) => {
+    const isUsed = (used === i + 1);
+    return '<div class="cand' + (isUsed ? ' cand-used' : '') + '">'
+         + '<span class="cand-no">' + (marks[i] || (i + 1)) + '</span>'
+         + escapeHtml(c)
+         + (isUsed ? '<span class="cand-tag">採用</span>' : '')
+         + '</div>';
+  }).join('') +
+  '<div class="cand-note">候補' + cands.length + '件すべてを判定に使っています</div>';
+}
+
 function applyResult(transcript, result, remaining){
   els.statusLine.textContent = '';
   els.resultBox.style.display = 'block';
@@ -1751,7 +1784,7 @@ function applyResult(transcript, result, remaining){
   els.badge.className = 'badge ' + (correct ? 'correct' : 'wrong');
   correct ? playCorrect() : playWrong();
 
-  els.heardText.textContent = `"${transcript}"`;
+  renderHeard(transcript, result);
   els.feedbackText.textContent = result.feedback || '';
   if(lastTiming) els.lastHeard.textContent = lastTiming + ' / ' + MODEL_ID;
 
