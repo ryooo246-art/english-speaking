@@ -270,8 +270,8 @@
 <script src="english_data.js" onerror="console.log('english_data.js not found')"></script>
 <script>
 // ===== Version =====
-const APP_VERSION = 'v3.7';
-const APP_UPDATED = '2026-12-09';
+const APP_VERSION = 'v3.8';
+const APP_UPDATED = '2026-12-15';
 document.getElementById('versionLabel').textContent = APP_VERSION + ' (' + APP_UPDATED + ')';
 
 // ===== Sound effects =====
@@ -841,6 +841,7 @@ function renderQuestion(){
   }
 
   lastCandidates = [];
+  lastAltCounts = [];
   els.resultBox.style.display = 'none';
   els.nextRow.style.display = 'none';
   // In hands-free the mic opens by itself; the button stays only as a fallback.
@@ -1205,6 +1206,7 @@ function openMic(attempt){
   try{
     isRecording = true;
     micOpenedAt = Date.now();
+    processedResults = 0;          // e.results starts afresh for each session
     recognition.start();
     els.waveform.classList.add('active');
     animateWaveform();
@@ -1335,6 +1337,54 @@ function skipQuestion(){
 }
 
 // ===== Speech recognition =====
+// Results already handled in the current recognition session. e.results is
+// per session, so this is reset whenever the mic is (re)started.
+let processedResults = 0;
+// Alternatives the engine returned for each chunk of the current answer
+let segmentAltCounts = [];
+let lastAltCounts = [];
+
+// One finished chunk of speech. Returns true when it ended the turn, so the
+// rest of the event's chunks are not processed.
+function handleChunk(alts, rawCount){
+  const anyAlt = fn => alts.some(a => fn(a));
+
+  // "ストップ" works from either screen and must not wait on the silence timer
+  if(handsFree && listenMode && anyAlt(isStopCommand)){
+    listenMode = null;
+    clearTimeout(silenceTimer);
+    cancelAutoNext(true);
+    stopHandsFree();
+    els.statusLine.textContent = 'ハンズフリーを終了しました。';
+    return true;
+  }
+
+  // While a result is on screen the app advances on its own, so nothing else
+  // is acted on - including reading the model answer aloud for practice.
+  if(handsFree && listenMode === 'command'){
+    els.lastHeard.textContent = '認識: 「' + alts[0] + '」';
+    return true;
+  }
+
+  // Commands end the turn immediately; they are never part of a sentence.
+  if(handsFree && listenMode === 'answer'){
+    if(anyAlt(isNextCommand)){ listenMode = null; clearTimeout(silenceTimer); skipQuestion(); return true; }
+    if(anyAlt(isGiveUpCommand)){
+      listenMode = null; clearTimeout(silenceTimer); stopListening(); els.giveUpBtn.click(); return true;
+    }
+  }
+
+  // Only ever collect while an answer is actually being taken. Without this
+  // guard a result arriving with no active mode - a late final from the
+  // previous screen - was appended to the next question's answer.
+  if(listenMode !== 'answer') return true;
+
+  segments.push(alts);
+  segmentAltCounts.push(rawCount);
+  els.statusLine.textContent = '聞き取り中... 「' + buildCandidates(segments)[0] + '」';
+  armSilenceTimer();
+  return false;
+}
 // How long a pause may be before the answer is considered finished. Longer
 // means fewer sentences cut in half, but a longer wait before grading starts.
 const SILENCE_END_MS = 1300;
@@ -1349,6 +1399,7 @@ let answerTurn = 0;
 
 function resetSegments(){
   segments = [];
+  segmentAltCounts = [];
   clearTimeout(silenceTimer);
   clearTimeout(utteranceCap);
   silenceTimer = null;
@@ -1388,6 +1439,7 @@ function finishUtterance(forTurn){
   if(forTurn !== undefined && forTurn !== answerTurn){ resetSegments(); return; }
 
   const candidates = buildCandidates(segments);
+  lastAltCounts = segmentAltCounts.slice();
   resetSegments();
   stopListening();
   handleTranscript(candidates[0], candidates);
@@ -1413,50 +1465,24 @@ if(SR){
   // truncate longer answers. End of speech is decided by SILENCE_END_MS below.
   recognition.continuous = true;
 
+  // In continuous mode Chrome can deliver SEVERAL finished chunks in one event.
+  // Reading only the last one silently dropped the others, so words went missing
+  // from the answer. Every new result is now walked, in order, exactly once.
   recognition.onresult = e => {
-    const res = e.results[e.results.length - 1];
-    if(!res || !res.isFinal) return;
+    for(let r = processedResults; r < e.results.length; r++){
+      const res = e.results[r];
+      if(!res) continue;
+      if(!res.isFinal) break;            // wait until it has settled
+      processedResults = r + 1;
 
-    const alts = [];
-    for(let i = 0; i < res.length; i++){
-      if(res[i] && res[i].transcript) alts.push(res[i].transcript.trim());
-    }
-    if(!alts.length) return;
-    const anyAlt = fn => alts.some(a => fn(a));
-
-    // "ストップ" works from either screen and must not wait on the silence timer
-    if(handsFree && listenMode && anyAlt(isStopCommand)){
-      listenMode = null;
-      clearTimeout(silenceTimer);
-      cancelAutoNext(true);
-      stopHandsFree();
-      els.statusLine.textContent = 'ハンズフリーを終了しました。';
-      return;
-    }
-
-    // While a result is on screen the app advances on its own, so nothing else
-    // is acted on - including reading the model answer aloud for practice.
-    if(handsFree && listenMode === 'command'){
-      els.lastHeard.textContent = '認識: 「' + alts[0] + '」';
-      return;
-    }
-
-    // Commands end the turn immediately; they are never part of a sentence.
-    if(handsFree && listenMode === 'answer'){
-      if(anyAlt(isNextCommand)){ listenMode = null; clearTimeout(silenceTimer); skipQuestion(); return; }
-      if(anyAlt(isGiveUpCommand)){
-        listenMode = null; clearTimeout(silenceTimer); stopListening(); els.giveUpBtn.click(); return;
+      const alts = [];
+      for(let i = 0; i < res.length; i++){
+        if(res[i] && res[i].transcript) alts.push(res[i].transcript.trim());
       }
+      if(!alts.length) continue;
+      // How many alternatives the engine really returned for this chunk
+      if(handleChunk(alts, res.length)) return;   // the turn ended
     }
-
-    // Only ever collect while an answer is actually being taken. Without this
-    // guard a result arriving with no active mode - a late final from the
-    // previous screen - was appended to the next question's answer.
-    if(listenMode !== 'answer') return;
-
-    segments.push(alts);
-    els.statusLine.textContent = '聞き取り中... 「' + buildCandidates(segments)[0] + '」';
-    armSilenceTimer();
   };
   recognition.onend = () => {
     isRecording = false;
@@ -1502,6 +1528,7 @@ els.micBtn.addEventListener('click', () => {
   els.waveform.classList.add('active');
   els.statusLine.textContent = '聞き取り中...';
   animateWaveform();
+  processedResults = 0;
   try{ recognition.start(); }catch(err){}
 });
 
@@ -1746,8 +1773,18 @@ function renderHeard(transcript, result){
   const cands = lastCandidates.length ? lastCandidates : [transcript];
   const used = Number.isInteger(result && result.usedCandidate) ? result.usedCandidate : 0;
 
+  // What the engine actually returned - measured, not assumed
+  const counts = lastAltCounts.length ? lastAltCounts : [];
+  const diag = counts.length
+    ? '<div class="cand-note">エンジンが返した候補数: '
+      + (counts.length === 1
+          ? counts[0] + '件'
+          : '区切り' + counts.length + 'つ / ' + counts.join('・') + '件')
+      + '</div>'
+    : '';
+
   if(cands.length === 1){
-    els.heardText.innerHTML = '<div class="cand">' + escapeHtml(cands[0]) + '</div>';
+    els.heardText.innerHTML = '<div class="cand">' + escapeHtml(cands[0]) + '</div>' + diag;
     return;
   }
 
@@ -1760,7 +1797,7 @@ function renderHeard(transcript, result){
          + (isUsed ? '<span class="cand-tag">採用</span>' : '')
          + '</div>';
   }).join('') +
-  '<div class="cand-note">候補' + cands.length + '件すべてを判定に使っています</div>';
+  '<div class="cand-note">候補' + cands.length + '件すべてを判定に使っています</div>' + diag;
 }
 
 function applyResult(transcript, result, remaining){
