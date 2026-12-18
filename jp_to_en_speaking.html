@@ -85,6 +85,14 @@
   .ans-en{font-family:var(--serif);font-size:17px;line-height:1.4;}
   .ans-item.said .ans-en{color:var(--muted);}
   .ans-item.matched{background:var(--accent-dim);border-radius:5px;padding-left:8px;padding-right:8px;}
+  .card.practice .grade-only,
+  .card.practice #micBtn,
+  .card.practice #giveUpBtn,
+  .card.practice .waveform,
+  .card.practice .variant-counter{display:none !important;}
+  .card.practice .result{border-top:none;margin-top:6px;padding-top:0;}
+  .card.practice .status-line{display:none;}
+  #practiceBtn.on{background:var(--accent);border-color:var(--accent);color:var(--paper);}
   .ans-item.hidden-ans .ans-en{color:var(--paper-line);font-style:italic;letter-spacing:2px;}
   .ans-note{font-size:12px;color:var(--muted);margin-top:3px;padding-left:9px;border-left:2px solid var(--paper-line);line-height:1.5;}
   .ans-speak{background:none;border:none;font-size:15px;padding:2px 6px;min-height:auto;cursor:pointer;color:var(--ink);flex-shrink:0;}
@@ -114,7 +122,7 @@
       <div>習得(80%〜) <b id="statHigh">0</b></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="card">
       <div class="chips">
         <span class="chip" id="lessonChip" style="visibility:hidden;">Lesson –</span>
         <span class="chip" id="groupChip" style="visibility:hidden;">–</span>
@@ -138,14 +146,14 @@
       </div>
 
       <div class="result" id="resultBox" style="display:none;">
-        <span class="badge" id="badge"></span>
+        <span class="badge grade-only" id="badge"></span>
 
-        <div class="block">
+        <div class="block grade-only">
           <div class="label">あなたの発話(認識結果)</div>
           <div class="body" id="heardText">—</div>
         </div>
 
-        <div class="block">
+        <div class="block grade-only">
           <div class="label">AIの判定コメント</div>
           <div class="body" id="feedbackText">—</div>
         </div>
@@ -194,6 +202,7 @@
 
     <div class="row" style="margin-bottom:12px;">
       <button class="ghost" id="handsFreeBtn" style="flex:1;">🙌 ハンズフリー開始</button>
+      <button class="ghost" id="practiceBtn" style="flex:1;">📖 プラクティス開始</button>
     </div>
     <div id="hfStatus" style="display:none;font-family:var(--mono);font-size:11px;color:var(--accent);
          text-align:center;margin-bottom:12px;padding:6px;background:var(--accent-dim);border-radius:4px;">
@@ -270,8 +279,8 @@
 <script src="english_data.js" onerror="console.log('english_data.js not found')"></script>
 <script>
 // ===== Version =====
-const APP_VERSION = 'v3.8';
-const APP_UPDATED = '2026-12-15';
+const APP_VERSION = 'v3.9';
+const APP_UPDATED = '2026-12-18';
 document.getElementById('versionLabel').textContent = APP_VERSION + ' (' + APP_UPDATED + ')';
 
 // ===== Sound effects =====
@@ -316,7 +325,7 @@ const els = {};
 ['fileInput','pasteArea','loadPasteBtn','loadStatus','practiceArea','emptyState',
  'jaPrompt','lvlChip','lessonChip','groupChip','variantCounter','statusLine','micBtn',
  'waveform','resultBox','badge','heardText','feedbackText','answerList','nextRow','nextBtn','giveUpBtn',
- 'exportBtn','statTotal','statLow','statHigh','statUnjudged','orderMode','apiKeyInput','saveKeyBtn','keyStatus','handsFreeBtn','hfStatus','lessonFilter','applyLessonBtn','lessonStatus','lastHeard',
+ 'exportBtn','statTotal','statLow','statHigh','statUnjudged','orderMode','apiKeyInput','saveKeyBtn','keyStatus','handsFreeBtn','hfStatus','practiceBtn','card','lessonFilter','applyLessonBtn','lessonStatus','lastHeard',
  'modelSelect','listModelsBtn','autoSpeak','rateSelect'].forEach(id => els[id] = document.getElementById(id));
 
 // ===== Storage shim (window.storage in artifacts, localStorage elsewhere) =====
@@ -854,11 +863,62 @@ function renderQuestion(){
   resetSegments();
   els.micBtn.classList.remove('on');
   els.giveUpBtn.style.display = '';
+
+  if(practiceMode) showPracticeCard();
 }
+
+// ===== Practice mode =====
+// Question, every answer and its note on one screen; no mic, no grading, and
+// nothing is recorded against the item's accuracy. 次へ moves to the next set.
+let practiceMode = false;
+
+function showPracticeCard(){
+  els.card.classList.add('practice');
+  // Hide explicitly: renderQuestion sets these inline, which a stylesheet rule
+  // cannot be relied on to override.
+  els.micBtn.style.display = 'none';
+  els.giveUpBtn.style.display = 'none';
+  els.variantCounter.textContent = '';
+  els.statusLine.textContent = '';
+  els.resultBox.style.display = 'block';
+  renderAnswerList(null, true);          // every answer, with its note and 🔊
+  els.nextRow.style.display = 'block';
+  els.nextBtn.textContent = '次へ →';
+  if(els.autoSpeak.checked && currentQ && currentQ.variants[0]){
+    setTimeout(() => speakText(currentQ.variants[0].en), 300);
+  }
+}
+
+function startPractice(){
+  if(handsFree) stopHandsFree();         // the two modes never run together
+  practiceMode = true;
+  stopListening();
+  els.practiceBtn.textContent = '⏹ プラクティス終了';
+  els.practiceBtn.classList.add('on');
+  if(currentQ) renderQuestion();
+}
+
+function stopPractice(){
+  practiceMode = false;
+  try{ speechSynthesis.cancel(); }catch(e){}
+  els.card.classList.remove('practice');
+  els.practiceBtn.textContent = '📖 プラクティス開始';
+  els.practiceBtn.classList.remove('on');
+  if(currentQ) renderQuestion();          // back to answering the same question
+}
+
+els.practiceBtn.addEventListener('click', () => {
+  practiceMode ? stopPractice() : startPractice();
+});
 
 els.nextBtn.addEventListener('click', () => {
   cancelAutoNext(true);
   stopListening();
+  if(practiceMode){
+    try{ speechSynthesis.cancel(); }catch(e){}
+    nextQuestion();
+    return;
+  }
   if(run && run.attempt < run.total){
     renderQuestion();      // same question, next acceptable answer
   } else {
@@ -1278,6 +1338,7 @@ async function primeMicPermission(){
 
 async function startHandsFree(){
   if(!recognition){ els.statusLine.textContent = 'このブラウザは音声認識に対応していません。'; return; }
+  if(practiceMode) stopPractice();
 
   handsFree = true;
   getAudioCtx();
